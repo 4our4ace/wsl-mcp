@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFile } from 'node:child_process';
 
-const VERSION = '1.3.0';
+const VERSION = '1.3.1';
 const HOME = os.homedir();
 const PORT = Number(process.env.WSL_MCP_PORT || 8765);
 const BIND = process.env.WSL_MCP_BIND || '127.0.0.1';

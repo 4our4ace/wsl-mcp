@@ -97,6 +97,7 @@ for f in server.mjs wsl-mcp windows-autostart.ps1 systemd/wsl-mcp.service system
     *) install -m 755 "$tmp/f" "$APP/$f" ;;
   esac
 done
+echo 'no-autoupdate: true' > "$APP/cloudflared.yml"
 ln -sfn "$APP/wsl-mcp" "$HOME/.local/bin/wsl-mcp"
 if [ ! -f "$CONF/config.env" ]; then
   port=8765 # WSL distros share their ports, so take the first free one

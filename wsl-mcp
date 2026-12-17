@@ -12,13 +12,16 @@ if [ -f "$CONF/config.env" ]; then . "$CONF/config.env"; fi
 
 die() { echo "wsl-mcp: $*" >&2; exit 1; }
 server() { "$APP/node" "$APP/server.mjs" "$@"; }
-# --config /dev/null: ignore any ~/.cloudflared/config.yml that belongs to another tunnel
-cloudflared() { "$APP/cloudflared" --config /dev/null --no-autoupdate "$@"; }
+# Its own config file: a ~/.cloudflared/config.yml may belong to another tunnel.
+cloudflared() { "$APP/cloudflared" --config "$APP/cloudflared.yml" "$@"; }
 
 base_url() {
   if [ -n "$WSL_MCP_PUBLIC_URL" ]; then echo "$WSL_MCP_PUBLIC_URL"; return; fi
   grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TLOG" 2>/dev/null | grep -v '//api\.' | tail -1
 }
+
+# Opens Gemini's "Connect to an MCP server" window with the address filled in.
+gemini_link() { echo "https://gemini.google.com/customize/connectors?hl=en&mcp_url=$(printf %s "$1/mcp" | sed 's#:#%3A#g; s#/#%2F#g')"; }
 
 set_conf() { # KEY VALUE
   local rest; rest=$(grep -v "^$1=" "$CONF/config.env" 2>/dev/null || true)
@@ -74,7 +77,7 @@ connect() {
 Your MCP address:  $u/mcp
 
   1. Open this link. It opens Gemini's "Connect to an MCP server" window with the address filled in:
-     https://gemini.google.com/customize/connectors?hl=en&mcp_url=$(printf %s "$u/mcp" | sed 's#:#%3A#g; s#/#%2F#g')
+     $(gemini_link "$u")
   2. Click Next, tick the box, click Connect, then "Agree and continue".
   3. A page with a code appears. Leave it open and come back here.
 
@@ -98,7 +101,7 @@ In a new chat, type @ and pick WSL from the menu (typing "@WSL" as plain text do
 TXT
         return
       fi
-      echo "Not approved."
+      echo "Not approved. To try again, open the link again. Still waiting ..."
       skip+="$code "
     done < <(server pending)
     sleep 1
@@ -175,6 +178,7 @@ uninstall() {
 case "${1:-help}" in
   connect) connect ;;
   url) u=$(base_url || true); [ -n "$u" ] || die "there is no public address yet"; echo "$u/mcp" ;;
+  link) u=$(base_url || true); [ -n "$u" ] || die "there is no public address yet"; gemini_link "$u" ;;
   status)
     for s in wsl-mcp wsl-mcp-tunnel; do printf '%-16s %s\n' "$s" "$(systemctl --user is-active "$s" || true)"; done
     u=$(base_url || true)
@@ -192,14 +196,15 @@ case "${1:-help}" in
   _tunnel) # run by wsl-mcp-tunnel.service
     mkdir -p "$STATE"; : > "$TLOG"
     if [ -n "$TUNNEL_ID" ]; then
-      exec "$APP/cloudflared" --config /dev/null --no-autoupdate tunnel --logfile "$TLOG" run --credentials-file "$CONF/tunnel.json" --url "http://127.0.0.1:$WSL_MCP_PORT" "$TUNNEL_ID"
+      exec "$APP/cloudflared" --config "$APP/cloudflared.yml" tunnel --logfile "$TLOG" run --credentials-file "$CONF/tunnel.json" --url "http://127.0.0.1:$WSL_MCP_PORT" "$TUNNEL_ID"
     fi
-    exec "$APP/cloudflared" --config /dev/null --no-autoupdate tunnel --logfile "$TLOG" --url "http://127.0.0.1:$WSL_MCP_PORT" ;;
+    exec "$APP/cloudflared" --config "$APP/cloudflared.yml" tunnel --logfile "$TLOG" --url "http://127.0.0.1:$WSL_MCP_PORT" ;;
   _wait) wait_online ;;
   help|-h|--help) cat <<'TXT'
 wsl-mcp connect               connect Gemini step by step
 wsl-mcp status                services, address, and whether it is reachable
 wsl-mcp url                   the address to paste into Gemini
+wsl-mcp link                  a Gemini link with the address filled in
 wsl-mcp logs                  follow the logs
 wsl-mcp restart               restart the server (the address stays the same)
 
