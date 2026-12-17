@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# wsl-mcp: controls the MCP server and its public address.
+set -euo pipefail
+APP="$HOME/.local/share/wsl-mcp"
+CONF="$HOME/.config/wsl-mcp"
+STATE="$HOME/.local/state/wsl-mcp"
+TLOG="$STATE/tunnel.log"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+WSL_MCP_PORT=8765 WSL_MCP_PUBLIC_URL='' TUNNEL_ID=''
+if [ -f "$CONF/config.env" ]; then . "$CONF/config.env"; fi
+
+die() { echo "wsl-mcp: $*" >&2; exit 1; }
+server() { "$APP/node" "$APP/server.mjs" "$@"; }
+# --config /dev/null: ignore any ~/.cloudflared/config.yml that belongs to another tunnel
+cloudflared() { "$APP/cloudflared" --config /dev/null --no-autoupdate "$@"; }
+
+base_url() {
+  if [ -n "$WSL_MCP_PUBLIC_URL" ]; then echo "$WSL_MCP_PUBLIC_URL"; return; fi
+  grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$TLOG" 2>/dev/null | grep -v '//api\.' | tail -1
+}
+
+set_conf() { # KEY VALUE
+  local rest; rest=$(grep -v "^$1=" "$CONF/config.env" 2>/dev/null || true)
+  (umask 077; mkdir -p "$CONF"; printf '%s\n' "$rest" "$1=$2" | sed '/^$/d' > "$CONF/config.env.tmp")
+  mv "$CONF/config.env.tmp" "$CONF/config.env"
+}
+
+# Checks the address through public DNS. The local resolver (router, Windows) is only used when public DNS is
+# blocked: asked too early about a new name, it would remember "does not exist" and then your browser fails too.
+answers() {
+  if [ -z "${DOH+x}" ]; then
+    DOH=(--doh-url https://1.1.1.1/dns-query)
+    curl -fsS -m 5 -o /dev/null -H 'accept: application/dns-json' 'https://1.1.1.1/dns-query?name=cloudflare.com&type=A' 2>/dev/null || DOH=()
+  fi
+  curl -fsS -m 8 "${DOH[@]}" "$1/" 2>/dev/null | grep -q 'wsl-mcp is running'
+}
+
+registered() { { [ -n "$WSL_MCP_PUBLIC_URL" ] && [ -z "$TUNNEL_ID" ]; } || grep -q 'Registered tunnel connection' "$TLOG" 2>/dev/null; }
+
+wait_online() {
+  local u='' i ok=0
+  printf 'Waiting for the public address '
+  for i in $(seq 1 45); do
+    if registered; then u=$(base_url || true); fi
+    if [ -n "$u" ] && answers "$u"; then
+      ok=$((ok + 1)); if [ "$ok" = 3 ]; then echo " ok"; return 0; fi # a new name takes a few seconds to reach every DNS server
+    else ok=0; fi
+    printf .; sleep 2
+  done
+  echo
+  echo "No answer from ${u:-the tunnel} yet. Look at: wsl-mcp logs" >&2
+  return 1
+}
+
+restart_all() {
+  mkdir -p "$STATE"
+  if [ -n "$WSL_MCP_PUBLIC_URL" ] && [ -z "$TUNNEL_ID" ]; then
+    systemctl --user disable --now wsl-mcp-tunnel 2>/dev/null || true
+  else
+    : > "$TLOG"
+    systemctl --user enable wsl-mcp-tunnel 2>/dev/null
+    systemctl --user restart wsl-mcp-tunnel
+  fi
+  systemctl --user restart wsl-mcp
+}
+
+connect() {
+  local u line code who answer skip=' '
+  wait_online || exit 1
+  u=$(base_url)
+  cat <<TXT
+
+Your MCP address:  $u/mcp
+
+  1. Open this link. It opens Gemini's "Connect to an MCP server" window with the address filled in:
+     https://gemini.google.com/customize/connectors?hl=en&mcp_url=$(printf %s "$u/mcp" | sed 's#:#%3A#g; s#/#%2F#g')
+  2. Click Next, tick the box, click Connect, then "Agree and continue".
+  3. A page with a code appears. Leave it open and come back here.
+
+Waiting for the request (Ctrl+C to stop) ...
+TXT
+  while :; do
+    while IFS= read -r line; do
+      code=${line%% *}
+      [[ $code =~ ^[A-Z0-9]{4}-[A-Z0-9]{4}$ ]] || continue
+      [[ $skip == *" $code "* ]] && continue
+      who=${line#"$code"}; who=${who#"${who%%[![:space:]]*}"}
+      echo
+      echo "Request from: $who"
+      read -r -p "Does the page in your browser show the code $code? [y/N] " answer < /dev/tty
+      if [[ $answer == [yY]* ]]; then
+        server approve "$code"
+        cat <<'TXT'
+
+Go back to the browser and click Connect to save the app.
+In a new chat, type @ and pick WSL from the menu (typing "@WSL" as plain text does not work).
+TXT
+        return
+      fi
+      echo "Not approved."
+      skip+="$code "
+    done < <(server pending)
+    sleep 1
+  done
+}
+
+domain() { # HOSTNAME on a domain that uses Cloudflare
+  local host=${1:-} tmp id out
+  host=${host#https://}; host=${host%%/*}; host=${host,,}
+  [[ $host =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]] || die "usage: wsl-mcp domain wsl.example.com   (a domain in your Cloudflare account)"
+  tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+  echo "Cloudflare asks which domain to use. Pick the one that contains $host."
+  # A separate HOME keeps this login away from an existing ~/.cloudflared. It is deleted afterwards.
+  HOME="$tmp" cloudflared tunnel login
+  local cert="$tmp/.cloudflared/cert.pem"
+  [ -f "$cert" ] || die "the Cloudflare login did not finish"
+  cloudflared tunnel --origincert "$cert" create --credentials-file "$tmp/tunnel.json" "wsl-mcp-$(od -An -N3 -tx1 /dev/urandom | tr -d ' \n')"
+  id=$(sed -n 's/.*"TunnelID":"\([0-9a-f-]*\)".*/\1/p' "$tmp/tunnel.json")
+  [ -n "$id" ] || die "could not create the tunnel"
+  out=$(cloudflared tunnel --origincert "$cert" route dns "$id" "$host" 2>&1) || { echo "$out" >&2; die "could not create the DNS record for $host"; }
+  # With a login for another domain, cloudflared creates host.example.com.other.com instead.
+  grep -qF "Added CNAME $host " <<<"$out" || { echo "$out" >&2; die "the DNS record was not created as $host. Was the right domain picked?"; }
+  mkdir -p "$CONF"; install -m 600 "$tmp/tunnel.json" "$CONF/tunnel.json"
+  set_conf TUNNEL_ID "$id"; set_conf WSL_MCP_PUBLIC_URL "https://$host"
+  TUNNEL_ID=$id WSL_MCP_PUBLIC_URL="https://$host"
+  restart_all
+  echo "Permanent address: https://$host/mcp"
+  echo "Apps that used the old address must be connected again: wsl-mcp connect"
+  wait_online || echo "If $host sits behind Cloudflare Access, add a Bypass policy for it." >&2
+}
+
+public_url() { # an address you publish yourself, e.g. Tailscale Funnel
+  local u=${1%/}; u=${u%/mcp}
+  [[ $u =~ ^https://[^/[:space:]]+$ ]] || die "usage: wsl-mcp public-url https://host.example.com"
+  set_conf TUNNEL_ID ''; set_conf WSL_MCP_PUBLIC_URL "$u"
+  TUNNEL_ID='' WSL_MCP_PUBLIC_URL=$u
+  restart_all
+  echo "Address: $u/mcp   (it must forward to http://127.0.0.1:$WSL_MCP_PORT)"
+}
+
+autostart() { # on | off
+  local ps script
+  [ -n "${WSL_DISTRO_NAME:-}" ] || die "autostart only works inside WSL"
+  ps=$(command -v powershell.exe || echo /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe)
+  [ -x "$ps" ] || die "cannot reach powershell.exe from WSL"
+  script=$(wslpath -w "$APP/windows-autostart.ps1")
+  case "${1:-}" in
+    on)
+      if pgrep -f '^wsl-mcp-keepalive' >/dev/null; then set -- -NoStart; else set --; fi
+      (cd /mnt/c 2>/dev/null; "$ps" -NoProfile -ExecutionPolicy Bypass -File "$script" -Distro "$WSL_DISTRO_NAME" "$@") ;;
+    off)
+      (cd /mnt/c 2>/dev/null; "$ps" -NoProfile -ExecutionPolicy Bypass -File "$script" -Distro "$WSL_DISTRO_NAME" -Remove)
+      pkill -f '^wsl-mcp-keepalive' || true ;;
+    *) die "usage: wsl-mcp autostart on|off" ;;
+  esac
+}
+
+uninstall() {
+  local answer
+  if [ "${1:-}" != --yes ]; then
+    read -r -p "Remove wsl-mcp, its settings and all connections? [y/N] " answer
+    [[ $answer == [yY]* ]] || exit 0
+  fi
+  if [ -n "${WSL_DISTRO_NAME:-}" ]; then autostart off || true; fi
+  systemctl --user disable --now wsl-mcp wsl-mcp-tunnel 2>/dev/null || true
+  rm -f "$HOME"/.config/systemd/user/wsl-mcp{,-tunnel}.service "$HOME/.local/bin/wsl-mcp"
+  systemctl --user daemon-reload || true
+  rm -rf "$APP" "$CONF" "$STATE"
+  echo "wsl-mcp is removed. Also remove the app in Gemini (Connectors > WSL > Delete)."
+  if [ -n "$TUNNEL_ID" ]; then echo "In Cloudflare, delete the tunnel $TUNNEL_ID and the DNS record for ${WSL_MCP_PUBLIC_URL#https://}."; fi
+  exit 0 # this script file is gone now
+}
+
+case "${1:-help}" in
+  connect) connect ;;
+  url) u=$(base_url || true); [ -n "$u" ] || die "there is no public address yet"; echo "$u/mcp" ;;
+  status)
+    for s in wsl-mcp wsl-mcp-tunnel; do printf '%-16s %s\n' "$s" "$(systemctl --user is-active "$s" || true)"; done
+    u=$(base_url || true)
+    printf '%-16s %s\n' address "${u:+$u/mcp}"
+    if [ -n "$u" ]; then printf '%-16s %s\n' reachable "$(answers "$u" && echo yes || echo no)"; fi
+    if [ -z "$WSL_MCP_PUBLIC_URL" ]; then echo "The address is temporary: it changes when the tunnel restarts. For a permanent one: wsl-mcp domain"; fi ;;
+  logs) exec journalctl --user -u wsl-mcp -u wsl-mcp-tunnel -n 50 -f -o short-iso ;;
+  restart) systemctl --user restart wsl-mcp; echo "Server restarted (same address)." ;;
+  pending|approve|clients|revoke) server "$@" ;;
+  domain) domain "${2:-}" ;;
+  public-url) public_url "${2:-}" ;;
+  temporary-url) set_conf TUNNEL_ID ''; set_conf WSL_MCP_PUBLIC_URL ''; TUNNEL_ID='' WSL_MCP_PUBLIC_URL=''; restart_all; wait_online; echo "$(base_url)/mcp" ;;
+  autostart) autostart "${2:-}" ;;
+  uninstall) uninstall "${2:-}" ;;
+  _tunnel) # run by wsl-mcp-tunnel.service
+    mkdir -p "$STATE"; : > "$TLOG"
+    if [ -n "$TUNNEL_ID" ]; then
+      exec "$APP/cloudflared" --config /dev/null --no-autoupdate tunnel --logfile "$TLOG" run --credentials-file "$CONF/tunnel.json" --url "http://127.0.0.1:$WSL_MCP_PORT" "$TUNNEL_ID"
+    fi
+    exec "$APP/cloudflared" --config /dev/null --no-autoupdate tunnel --logfile "$TLOG" --url "http://127.0.0.1:$WSL_MCP_PORT" ;;
+  _wait) wait_online ;;
+  help|-h|--help) cat <<'TXT'
+wsl-mcp connect               connect Gemini step by step
+wsl-mcp status                services, address, and whether it is reachable
+wsl-mcp url                   the address to paste into Gemini
+wsl-mcp logs                  follow the logs
+wsl-mcp restart               restart the server (the address stays the same)
+
+wsl-mcp pending               connection requests waiting for approval
+wsl-mcp approve CODE          allow a connection request
+wsl-mcp clients               connected apps
+wsl-mcp revoke                disconnect all apps
+
+wsl-mcp domain HOST           permanent address on your own Cloudflare domain
+wsl-mcp public-url URL        use an address you publish yourself (e.g. Tailscale Funnel)
+wsl-mcp temporary-url         go back to a free temporary address
+wsl-mcp autostart on|off      start WSL with Windows and keep it running
+wsl-mcp uninstall             remove everything
+TXT
+    ;;
+  *) die "unknown command: $1 (see: wsl-mcp help)" ;;
+esac

@@ -1,0 +1,11 @@
+[Unit]
+Description=wsl-mcp: public HTTPS tunnel (Cloudflare)
+After=wsl-mcp.service
+
+[Service]
+ExecStart=%h/.local/share/wsl-mcp/wsl-mcp _tunnel
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

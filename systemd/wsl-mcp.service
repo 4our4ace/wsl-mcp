@@ -1,0 +1,12 @@
+[Unit]
+Description=wsl-mcp: MCP server for this machine
+
+[Service]
+EnvironmentFile=-%h/.config/wsl-mcp/config.env
+ExecStart=%h/.local/share/wsl-mcp/node %h/.local/share/wsl-mcp/server.mjs
+WorkingDirectory=%h
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
